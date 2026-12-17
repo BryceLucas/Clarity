@@ -1,0 +1,11 @@
+<Project>
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+    <NativeExt Condition="$([MSBuild]::IsOSPlatform('Windows'))">dll</NativeExt>
+    <NativeExt Condition="'$(NativeExt)' == ''">so</NativeExt>
+    <NativeDir>$(MSBuildThisFileDirectory)artifacts/native/</NativeDir>
+  </PropertyGroup>
+</Project>

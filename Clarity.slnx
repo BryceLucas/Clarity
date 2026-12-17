@@ -1,0 +1,9 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Clarity.Audio/Clarity.Audio.csproj" />
+    <Project Path="src/Clarity.Cli/Clarity.Cli.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Clarity.Tests/Clarity.Tests.csproj" />
+  </Folder>
+</Solution>
