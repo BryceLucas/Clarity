@@ -1,6 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup><OutputType>Exe</OutputType></PropertyGroup>
   <ItemGroup>
+    <None Update="Check-Cable.ps1" CopyToOutputDirectory="PreserveNewest" />
     <None Update="NAudio-LICENSE.txt" CopyToOutputDirectory="PreserveNewest" />
     <PackageReference Include="NAudio.Wasapi" Version="2.2.1" />
     <ProjectReference Include="../Clarity.Audio/Clarity.Audio.csproj" />

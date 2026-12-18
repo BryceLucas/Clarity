@@ -1,104 +1,163 @@
 using System.Diagnostics;
-using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using Clarity.Audio;
 using NAudio.CoreAudioApi;
-using NAudio.Wave;
 
 namespace Clarity.Cli;
 
 [SupportedOSPlatform("windows")]
-internal static class Microphone
+internal sealed class Microphone
 {
-    private sealed class Meter : IFrameSink
+    private sealed class Discard : IFrameSink
     {
-        public long Frames;
-        public float Peak;
-        public void Write(ReadOnlySpan<float> frame)
-        {
-            Frames++;
-            foreach (float value in frame) Peak = Math.Max(Peak, Math.Abs(value));
-        }
-        public void Reset() => Peak = 0;
+        public void Reset() { }
+        public void Write(ReadOnlySpan<float> frame) { }
+    }
+    private sealed record Selection(string Id, bool Mute, bool Bypass);
+    private volatile Selection selection;
+    private readonly string? renderId;
+    private readonly ManualResetEvent stop = new(false);
+    private volatile string status = "Starting muted";
+    private volatile CaptureStream? live;
+    private volatile RouteBuffer? buffer;
+
+    private Microphone(string id, string? render)
+    {
+        selection = new(id, true, false);
+        renderId = render;
     }
 
-    private static bool IsRoute(string name) =>
-        new[] { "loopback", "stereo mix", "what u hear", "virtual", "cable", "voicemeeter", "clarity microphone" }
-            .Any(word => name.Contains(word, StringComparison.OrdinalIgnoreCase));
-
-    public static int Run(string? id)
+    private static void List()
     {
         using var devices = new MMDeviceEnumerator();
-        var active = devices.EnumerateAudioEndPoints(DataFlow.Capture, DeviceState.Active);
+        var active = devices.EnumerateAudioEndPoints(DataFlow.All, DeviceState.Active);
         for (int i = 0; i < active.Count; i++)
         {
-            using var mic = active[i];
-            if (id == null)
-            {
-                Console.WriteLine($"{mic.FriendlyName}  {(IsRoute(mic.FriendlyName) ? "[blocked route]" : mic.ID)}");
-                continue;
-            }
-            if (mic.ID != id) continue;
-            if (IsRoute(mic.FriendlyName)) throw new InvalidOperationException("Select a physical headset.");
-            Capture(mic);
-            return 0;
+            using var device = active[i];
+            var kind = Endpoint.Kind(device);
+            if (kind != "blocked" || device.DataFlow == DataFlow.Capture)
+                Console.WriteLine($"{kind}  {device.FriendlyName}  {device.ID}");
         }
-        if (id != null) throw new InvalidOperationException("Selected microphone unavailable. No fallback.");
-        Console.WriteLine("Verify the physical headset before selection. Names cannot rule out virtual inputs.");
-        return 0;
+        Console.WriteLine("Verify the physical headset. Labels and form factors cannot exclude every virtual device.");
     }
 
-    private static void Capture(MMDevice device)
+    public static int Run(string[] args)
     {
-        using var ready = new AutoResetEvent(false);
-        using var client = device.AudioClient;
-        var mix = client.MixFormat;
-        if (mix.Channels is not (1 or 2)) throw new NotSupportedException("Use mono or stereo.");
-        // Shared-mode Windows SRC handles device rates including 44.1 kHz.
-        var format = WaveFormat.CreateIeeeFloatWaveFormat(FrameProcessor.Rate, mix.Channels);
-        client.Initialize(AudioClientShareMode.Shared, AudioClientStreamFlags.EventCallback |
-            AudioClientStreamFlags.AutoConvertPcm | AudioClientStreamFlags.SrcDefaultQuality,
-            0, 0, format, Guid.Empty);
-        client.SetEventHandle(ready.SafeWaitHandle.DangerousGetHandle());
-        var capture = client.AudioCaptureClient;
-        float[] packet = new float[checked(client.BufferSize * mix.Channels)];
-        var meter = new Meter();
-        using var stream = new CaptureStream(meter);
-        using var stop = new ManualResetEvent(false);
-        WaitHandle[] events = [stop, ready];
-        void Cancel(object? sender, ConsoleCancelEventArgs e) { e.Cancel = true; stop.Set(); }
-        Console.WriteLine($"{mix.SampleRate} Hz / {mix.Channels} channels -> 48000 Hz mono. Ctrl+C to stop. Meter only.");
-        Console.CancelKeyPress += Cancel;
+        if (args is ["devices"]) { List(); return 0; }
+        if (args is ["probe", var mic, var cable, var mode])
+            return Probe.Run(mic, cable, mode);
+        var session = new Microphone(args[1], args.Length == 3 ? args[2] : null);
+        return session.Interact();
+    }
+
+    private int Interact()
+    {
+        Console.WriteLine(renderId == null ? "Dialer microphone unavailable. Local meter only."
+            : "Isolated route test. Keep all calling apps closed. Mute affects only this stream.");
+        Console.WriteLine("Commands: unmute, mute, bypass, process, switch <mic ID>, devices, quit");
+        var worker = new Thread(RunAudio) { IsBackground = true, Name = "Clarity WASAPI" };
+        worker.Start();
+        using var monitor = new Timer(_ =>
+        {
+            var stream = live;
+            var queue = buffer;
+            Console.WriteLine(stream == null ? status :
+                $"{status} | in {stream.InputPeak:F3} out {stream.OutputPeak:F3} clips {stream.Clipped} gaps {stream.Discontinuities} queued {queue?.Count} drops {queue?.Dropped} underruns {queue?.Underruns}");
+        }, null, 0, 500);
         try
         {
-            client.Start();
-            long last = Stopwatch.GetTimestamp();
-            while (WaitHandle.WaitAny(events, 1000) != 0)
+            while (Console.ReadLine() is string line && line != "quit")
             {
-                if (Stopwatch.GetElapsedTime(last).TotalSeconds >= 1)
-                    throw new IOException("Microphone stalled. Check connection and reselect.");
-                while (!stop.WaitOne(0) && capture.GetNextPacketSize() > 0)
+                if (line == "devices") { List(); continue; }
+                selection = line switch
                 {
-                    var ptr = capture.GetBuffer(out int frames, out AudioClientBufferFlags flags);
-                    int count = checked(frames * mix.Channels);
-                    try
-                    {
-                        if ((flags & AudioClientBufferFlags.Silent) != 0) Array.Clear(packet, 0, count);
-                        else Marshal.Copy(ptr, packet, 0, count);
-                    }
-                    finally { capture.ReleaseBuffer(frames); }
-                    stream.Push(packet.AsSpan(0, count), mix.Channels,
-                        (flags & AudioClientBufferFlags.DataDiscontinuity) != 0);
-                    last = Stopwatch.GetTimestamp();
-                }
+                    "mute" => selection with { Mute = true },
+                    "unmute" => selection with { Mute = false },
+                    "process" => selection with { Bypass = false },
+                    "bypass" => selection with { Bypass = true },
+                    _ when line.StartsWith("switch ") && line.Length > 7 =>
+                        new Selection(line[7..].Trim(), true, selection.Bypass),
+                    _ => selection
+                };
             }
-            client.Stop();
-            Console.WriteLine($"Frames {meter.Frames}, peak {meter.Peak:F4}, clipped samples {stream.Clipped}, gaps {stream.Discontinuities}");
         }
         finally
         {
-            Console.CancelKeyPress -= Cancel;
-            Array.Clear(packet);
+            stop.Set();
+            worker.Join();
+            stop.Dispose();
+        }
+        return 0;
+    }
+
+    private void RunAudio()
+    {
+        while (!stop.WaitOne(0))
+        {
+            string id = selection.Id;
+            try { Stream(id); }
+            catch (Exception ex)
+            {
+                status = ex.HResult switch
+                {
+                    unchecked((int)0x80070005) => "Permission denied. Check Windows microphone privacy.",
+                    unchecked((int)0x8889000A) => "Device busy. Close exclusive audio clients.",
+                    unchecked((int)0x88890008) => "Unsupported format. Select mono/stereo.",
+                    unchecked((int)0x88890004) => "Endpoint disconnected.",
+                    _ => $"Capture or route unavailable ({ex.HResult:X8}). Check selected endpoint IDs."
+                } + " Output stopped. Retrying selected IDs only.";
+                live = null;
+                stop.WaitOne(1000);
+            }
+            finally { live = null; buffer = null; }
+        }
+    }
+
+    private void Stream(string id)
+    {
+        using var input = new Endpoint(id, "mic");
+        using var output = renderId == null ? null : new Endpoint(renderId, "render");
+        var queue = new RouteBuffer();
+        using var stream = new CaptureStream(output == null ? new Discard() : queue);
+        WaitHandle[] events = output == null ? [stop, input.Ready] : [stop, input.Ready, output.Ready];
+        string route = $"{input.Name} -> {output?.Name ?? "local meter"}";
+        Selection? applied = null;
+        long received = Stopwatch.GetTimestamp(), sent = received;
+        buffer = queue;
+        live = stream;
+        while (true)
+        {
+            int index = WaitHandle.WaitAny(events, 100);
+            var current = selection;
+            if (index == 0 || current.Id != id) return;
+            if (current != applied)
+            {
+                stream.SetMode(current.Mute, current.Bypass);
+                output?.FlushIfChanged(queue);
+                // Never pass packets captured during mute across unmute.
+                if (applied is { Mute: true } && !current.Mute) input.Restart();
+                applied = current;
+                status = $"{route} | {(current.Mute ? "MUTED" : "live")} {(current.Bypass ? "bypass" : "RNNoise")}";
+            }
+            if (Stopwatch.GetElapsedTime(received).TotalSeconds >= 1 ||
+                (output != null && Stopwatch.GetElapsedTime(sent).TotalSeconds >= 1))
+                throw new IOException("Stalled audio endpoint.");
+            if (index == 1)
+            {
+                while (selection == current && !stop.WaitOne(0))
+                {
+                    var packet = input.Read();
+                    if (packet.IsEmpty) break;
+                    stream.Push(packet, input.Channels, (input.Flags & AudioClientBufferFlags.DataDiscontinuity) != 0);
+                    output?.FlushIfChanged(queue);
+                    received = Stopwatch.GetTimestamp();
+                }
+            }
+            if (index == 2 && selection == current)
+            {
+                output!.Render(queue, current.Mute);
+                sent = Stopwatch.GetTimestamp();
+            }
         }
     }
 }

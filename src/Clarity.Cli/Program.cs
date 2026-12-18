@@ -1,14 +1,13 @@
 using Clarity.Cli;
 
-Console.WriteLine("Local test mode. Dialer microphone unavailable.");
-if (args is ["devices"] or ["capture", _])
+if (args is ["devices"] or ["capture", _] or ["route", _, _] or ["probe", _, _, _])
 {
     if (!OperatingSystem.IsWindows())
     {
         Console.Error.WriteLine("WASAPI requires Windows.");
         return 2;
     }
-    try { return Microphone.Run(args.Length == 2 ? args[1] : null); }
+    try { return Microphone.Run(args); }
     catch (Exception ex)
     {
         Console.Error.WriteLine(ex.HResult switch
@@ -22,6 +21,7 @@ if (args is ["devices"] or ["capture", _])
         return 1;
     }
 }
+Console.WriteLine("Local test mode. Dialer microphone unavailable.");
 if (args.Length is < 2 or > 3 || args.Length == 3 && args[2] is not ("bypass" or "mute" or "process"))
 {
     Console.Error.WriteLine("Usage: Clarity.Cli input.wav new-output.wav [process|bypass|mute]");
